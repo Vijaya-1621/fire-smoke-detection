@@ -1,57 +1,78 @@
 import cv2
 import os
-import time
 from datetime import datetime
 import pygame
-
+from collections import deque
+import threading
+import time
 from infer_frame import predict_frame
-from temporal_logic import TemporalAnalyzer
 from flame_utils import get_flame_area
+from telegram_notifier import send_telegram_alert
+from notifier import send_alert
+from location_service import get_live_location
 
 
 # -------------------------------
-# Configuration
+# Siren setup
 # -------------------------------
-
-MIN_RECORD_SECONDS = 20   # Minimum emergency recording duration
-
-
-# -------------------------------
-# Initialize Analyzer
-# -------------------------------
-
-analyzer = TemporalAnalyzer(
-    window=10,
-    fire_thresh=0.75,
-    smoke_thresh=0.6
-)
-
-
-# -------------------------------
-# Initialize Siren
-# -------------------------------
-
-pygame.mixer.init()
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SIREN_PATH = os.path.join(BASE_DIR, "..", "siren.wav")
-
-pygame.mixer.music.load(SIREN_PATH)
-pygame.mixer.music.set_volume(1.0)
 
 siren_on = False
+siren_available = False
+
+try:
+    pygame.mixer.init()
+
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    SIREN_PATH = os.path.join(BASE_DIR, "..", "siren.wav")
+
+    pygame.mixer.music.load(SIREN_PATH)
+    pygame.mixer.music.set_volume(1.0)
+
+    siren_available = True
+    print("🔊 Siren system ready")
+
+except Exception as e:
+    print("⚠ Audio not available:", e)
 
 
 # -------------------------------
-# Recording Variables
+# Background alert function
 # -------------------------------
 
-recording = False
-video_writer = None
-recording_start_time = None
+def send_alert_thread(video_path, confidence):
+
+    try:
+        lat, lng, city = get_live_location()
+
+        maps_link = f"https://maps.google.com/?q={lat},{lng}"
+
+        send_alert(
+            video_path=video_path,
+            accuracy=confidence * 100,
+            location_text=city
+        )
+
+        message = f"""
+🔥 FIRE EMERGENCY ALERT
+
+Confidence: {confidence*100:.2f}%
+
+Location:
+{maps_link}
+
+City: {city}
+"""
+
+        send_telegram_alert(message, video_path)
+
+        print("📧 Email alert sent successfully")
+
+    except Exception as e:
+        print("❌ Email failed:", e)
 
 
 # -------------------------------
-# Open Webcam
+# Webcam
 # -------------------------------
 
 cap = cv2.VideoCapture(0)
@@ -60,152 +81,223 @@ if not cap.isOpened():
     print("❌ Cannot open webcam")
     exit()
 
-print("🚀 Real-time CCTV Fire Monitoring Started")
-print("Press 'q' to quit")
+print("🚀 Fire Monitoring Started")
+print("Press q to exit")
 
 
 # -------------------------------
-# State Variables
+# Recording parameters
 # -------------------------------
 
-current_state = 0
-state_lock_frames = 0
+FPS = 20
+PRE_RECORD_SECONDS = 15
+POST_RECORD_SECONDS = 15
 
+buffer_size = FPS * PRE_RECORD_SECONDS
+frame_buffer = deque(maxlen=buffer_size)
+
+post_record_frames = 0
+
+
+# -------------------------------
+# Recording setup
+# -------------------------------
+
+fourcc = cv2.VideoWriter_fourcc(*'XVID')
+
+video_writer = None
+recording = False
+current_video_path = None
+fire_event_active = False
+alert_sent = False
+last_record_time = 0
+RECORD_COOLDOWN = 60   # seconds
+# -------------------------------
+# Detection variables
+# -------------------------------
+
+frame_count = 0
+label = "normal"
+confidence = 0.0
+
+critical_frames = 0
+CRITICAL_THRESHOLD = 12
+flame_history = []
+FLICKER_WINDOW = 6
+
+# -------------------------------
+# Main loop
+# -------------------------------
 
 while True:
+
     ret, frame = cap.read()
+
     if not ret:
         break
 
-    temp_path = "temp_frame.jpg"
-    cv2.imwrite(temp_path, frame)
+    frame = cv2.resize(frame, (640, 480))
 
-    label, confidence = predict_frame(temp_path)
+    frame_buffer.append(frame.copy())
 
-    flame_area, frame_area = get_flame_area(temp_path)
+    frame_count += 1
+
+
+    # CNN prediction
+    if frame_count % 3 == 0:
+        label, confidence = predict_frame(frame)
+
+
+    # Flame detection
+    flame_area, frame_area = get_flame_area(frame)
+
     relative_area = flame_area / frame_area if frame_area > 0 else 0
+    # store flame history
+    flame_history.append(relative_area)
 
-    analyzer.update(label, confidence, relative_area)
-    level = analyzer.get_alert_level()
+    if len(flame_history) > FLICKER_WINDOW:
+        flame_history.pop(0)
+    # Detect flame flicker
+    flicker_detected = False
 
-    # -------------------------------
-    # Hysteresis
-    # -------------------------------
+    if len(flame_history) == FLICKER_WINDOW:
 
-    if level == 3:
-        current_state = 3
-        state_lock_frames = 45
+        variation = max(flame_history) - min(flame_history)
 
-    elif state_lock_frames > 0:
-        state_lock_frames -= 1
-        level = current_state
+        # fire flickers, sun does not
+        if variation > 0.002:
+            flicker_detected = True
+    # Improve detection
+    if flame_area > 1500:
+        relative_area = max(relative_area, 0.03)
 
-    else:
-        current_state = level
-
-    level = current_state
+    if label == "fire" and confidence > 0.75:
+        relative_area = max(relative_area, 0.05)
 
 
-    # -------------------------------
-    # Alert Handling
-    # -------------------------------
+    # Severity estimation
+    if label == "fire" and confidence > 0.70 and relative_area > 0.003:
 
-    if level == 0:
-        text = "NORMAL"
-        color = (0, 255, 0)
-
-        if siren_on:
-            pygame.mixer.music.stop()
-            siren_on = False
-
-    elif level == 1:
-        text = "SMOKE WARNING"
-        color = (0, 255, 255)
-
-        if siren_on:
-            pygame.mixer.music.stop()
-            siren_on = False
-
-    elif level == 2:
-        text = "FIRE WARNING"
-        color = (0, 165, 255)
-
-        if siren_on:
-            pygame.mixer.music.stop()
-            siren_on = False
+        if relative_area < 0.02:
+            severity = "MEDIUM"
+        else:
+            severity = "CRITICAL"
 
     else:
-        text = "EMERGENCY FIRE"
-        color = (0, 0, 255)
+        severity = "LOW"
 
-        # Start Siren
-        if not siren_on:
+
+    # Stable fire detection
+    if severity == "CRITICAL" and label == "fire" and confidence > 0.80:
+        critical_frames += 1
+    else:
+        critical_frames = 0
+
+
+    # reset event when fire disappears
+    if severity != "CRITICAL" and not recording:
+        fire_event_active = False
+        alert_sent = False
+
+    # Start recording when fire stable
+    if (critical_frames >= CRITICAL_THRESHOLD and not fire_event_active and not recording and relative_area>0.02):
+        fire_event_active = True
+
+        if siren_available and not siren_on:
             pygame.mixer.music.play(-1)
             siren_on = True
 
-            # Save snapshot
-            os.makedirs("alerts", exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            cv2.imwrite(f"alerts/emergency_{timestamp}.jpg", frame)
+        os.makedirs("recordings", exist_ok=True)
 
-        # Start Recording
-        if not recording:
-            os.makedirs("recordings", exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            video_path = f"recordings/emergency_{timestamp}.avi"
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-            fourcc = cv2.VideoWriter_fourcc(*"XVID")
-            video_writer = cv2.VideoWriter(
-                video_path,
-                fourcc,
-                20.0,
-                (frame.shape[1], frame.shape[0])
-            )
+        current_video_path = f"recordings/emergency_{timestamp}.avi"
 
-            recording = True
-            recording_start_time = time.time()
-            print("🎥 Recording started:", video_path)
+        video_writer = cv2.VideoWriter(
+            current_video_path,
+            fourcc,
+            FPS,
+            (frame.shape[1], frame.shape[0])
+        )
+
+        # write 15 sec before fire
+        for bf in frame_buffer:
+            video_writer.write(bf)
+
+        recording = True
+        post_record_frames = FPS * POST_RECORD_SECONDS
+
+        print("🔴 Recording started")
+
+        # send alerts in background
+        if not alert_sent:
+
+            threading.Thread(
+                target=send_alert_thread,
+                args=(current_video_path, confidence),
+                daemon=True
+            ).start()
+
+            alert_sent = True
 
 
-    # -------------------------------
-    # Recording Logic (Minimum Duration)
-    # -------------------------------
-
+    # Recording control
     if recording:
-        video_writer.write(frame)
 
-        elapsed = time.time() - recording_start_time
+        if post_record_frames > 0:
+            video_writer.write(frame)
+            post_record_frames -= 1
 
-        # Stop only if fire ended AND minimum duration reached
-        if level != 3 and elapsed >= MIN_RECORD_SECONDS:
+        else:
             video_writer.release()
             recording = False
-            print("⛔ Recording stopped")
+
+            if siren_available and siren_on:
+                pygame.mixer.music.stop()
+                siren_on = False
+
+            print("🟢 Recording finished (30 sec clip)")
 
 
-    # -------------------------------
-    # Overlay Text
-    # -------------------------------
+    # Display status
 
-    cv2.putText(
-        frame,
-        f"{text} | Conf: {confidence:.2f}",
-        (20, 40),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        1,
-        color,
-        3
-    )
+    if severity == "CRITICAL":
+        text = "EMERGENCY FIRE"
+        color = (0,0,255)
 
-    cv2.putText(
-        frame,
-        f"Flame Area: {relative_area*100:.2f}%",
-        (20, 80),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        color,
-        2
-    )
+    elif severity == "MEDIUM":
+        text = "FIRE WARNING"
+        color = (0,165,255)
+
+    else:
+        text = "NORMAL"
+        color = (0,255,0)
+
+
+    cv2.putText(frame,
+                f"{text} | Conf: {confidence:.2f}",
+                (20,40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                color,
+                3)
+
+    cv2.putText(frame,
+                f"Flame Area: {relative_area*100:.2f}%",
+                (20,80),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                color,
+                2)
+
+    cv2.putText(frame,
+                f"Severity: {severity}",
+                (20,120),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                color,
+                2)
+
 
     cv2.imshow("CCTV Fire Monitoring System", frame)
 
@@ -213,13 +305,12 @@ while True:
         break
 
 
-# -------------------------------
-# Cleanup
-# -------------------------------
+cap.release()
 
 if recording:
     video_writer.release()
 
-pygame.mixer.music.stop()
-cap.release()
+if siren_available:
+    pygame.mixer.music.stop()
+
 cv2.destroyAllWindows()
