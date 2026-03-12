@@ -1,11 +1,10 @@
-from camera_config import CAMERAS
+from camera_config import CAMERA
 
-def get_live_location(camera_id):
+def get_live_location():
 
-    camera = CAMERAS[camera_id]
+    latitude = CAMERA["lat"]
+    longitude = CAMERA["lon"]
+    city = CAMERA["city"]
+    emails = CAMERA["emails"]
 
-    latitude = camera["lat"]
-    longitude = camera["lon"]
-    city = camera["city"]
-
-    return latitude, longitude, city
+    return latitude, longitude, city, emails

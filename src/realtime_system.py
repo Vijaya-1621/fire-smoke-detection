@@ -1,4 +1,4 @@
-import cv2
+import cv2 
 import os
 from datetime import datetime
 import pygame
@@ -42,14 +42,14 @@ except Exception as e:
 def send_alert_thread(video_path, confidence):
 
     try:
-        lat, lng, city = get_live_location()
-
+        lat, lng, city, emails = get_live_location()
         maps_link = f"https://maps.google.com/?q={lat},{lng}"
 
         send_alert(
-            video_path=video_path,
-            accuracy=confidence * 100,
-            location_text=city
+        video_path=video_path,
+        accuracy=confidence * 100,
+        location_text=city,
+        to_emails=emails
         )
 
         message = f"""

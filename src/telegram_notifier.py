@@ -5,22 +5,33 @@ CHAT_ID = "6898360686"
 
 def send_telegram_alert(message, video_path=None):
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    try:
 
-    payload = {
-        "chat_id": CHAT_ID,
-        "text": message
-    }
+        # Send text message
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
-    requests.post(url, data=payload)
+        data = {
+            "chat_id": CHAT_ID,
+            "text": message
+        }
 
-    # Send video if provided
-    if video_path:
-        video_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
+        requests.post(url, data=data)
 
-        with open(video_path, "rb") as video:
-            requests.post(
-                video_url,
-                data={"chat_id": CHAT_ID},
-                files={"video": video}
-            )
+        # Send video if available
+        if video_path:
+
+            url_video = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
+
+            with open(video_path, "rb") as video:
+
+                files = {"video": video}
+
+                data = {"chat_id": CHAT_ID}
+
+                requests.post(url_video, files=files, data=data)
+
+        print("📲 Telegram alert sent")
+
+    except Exception as e:
+
+        print("❌ Telegram alert failed:", e)
